@@ -11,12 +11,12 @@ AERIS is organized into nine sequential engineering milestones. Each milestone d
 flowchart TD
     M1["Milestone 1: Project Foundation\n(Specifications & Research Design)"] --> M2["Milestone 2: Application Infrastructure\n(Monorepo, API, Dev Environment)"]
     M2 --> M3["Milestone 3: Data Acquisition & Validation\n(Dataset Ingestion & Quality Checks)"]
-    M3 --> M4["Milestone 4: Data Preparation\n(Imputation, Leak-Free Splitting & Sequences)"]
-    M4 --> M5["Milestone 5: Forecasting Models\n(Tabular & Deep Learning Baselines)"]
-    M5 --> M6["Milestone 6: Attention & Fuzzy Intelligence\n(Temporal & Fuzzy Attention Hybrids)"]
-    M6 --> M7["Milestone 7: Evaluation & Explainability\n(Benchmarks, Ablation & XAI Attribution)"]
-    M7 --> M8["Milestone 8: Application Integration\n(Prediction API & Analytical Dashboard)"]
-    M8 --> M9["Milestone 9: Deployment & Validation\n(Containerization & End-to-End Testing)"]
+    M3 --> M4["Milestone 4: Data Cleaning & Preprocessing\n(Splits, Imputation & StandardScaler)"]
+    M4 --> M5["Milestone 5: Feature Engineering & Sequences\n(82 Features & 30-Day Lookback Tensors)"]
+    M5 --> M6["Milestone 6: Baseline ML Models\n(XGBoost & LightGBM on 2,460 Features)"]
+    M6 --> M7["Milestone 7: Advanced Forecasting Models\n(LSTM, BiLSTM, Transformer, CNN-BiLSTM & Fuzzy Attn)"]
+    M7 --> M8["Milestone 8: Evaluation & Explainability\n(Benchmarks, Ablations, SHAP & Attention XAI)"]
+    M8 --> M9["Milestone 9: Application Integration & Deployment\n(API, 9-Page Dashboard, E2E & Docker)"]
 ```
 
 ---
@@ -63,98 +63,95 @@ flowchart TD
   2. Build schema validation engine to enforce column types and structure.
   3. Profile missing data distributions and temporal continuity across cities.
   4. Save validated, city-partitioned Parquet tables in `data/processed/`.
-* **Deliverables:** `src/data/ingestion.py`, `src/data/schema.py`, validation test suite, and data profile summary.
+* **Deliverables:** `backend/app/data/ingestion.py`, `backend/app/data/schema.py`, `backend/app/data/eda.py`, validation test suite, `data/metadata/dataset_profile.json`, `outputs/eda/`.
 * **Dependencies:** Milestone 2.
 * **Completion Criteria:** Ingestion pipeline parses 100% of rows without unhandled exceptions; missingness distributions documented.
 
 ---
 
-### Milestone 4 — Data Preparation
+### Milestone 4 — Data Cleaning and Preprocessing
 * **Status:** `Complete`
-* **Objective:** Implement leak-free chronological partitioning, city-aware missing value imputation, and StandardScaler normalization.
+* **Objective:** Implement leak-free chronological partitioning, city-aware missing-value imputation, target-validity preservation, and `StandardScaler` normalization.
 * **Key Tasks:**
   1. Partition data chronologically (70% Train, 15% Validation, 15% Test) strictly within individual cities.
-  2. Fit scalers (`RobustScaler` / `MinMaxScaler`) strictly on the training partition; serialize to `artifacts/scalers/`.
-  3. Apply localized linear interpolation for small gaps ($\le 5$ days) and forward/backward padding.
-  4. Compute pollutant rates of change ($\text{ROC}$) and rolling volatility statistics.
-  5. Generate sliding lookback windows of 30 days ($T=30$) mapped to target $\text{AQI}_{t+1}$.
-* **Deliverables:** `src/preprocessing/`, `src/features/`, and formatted numpy sequence arrays (`X_train.npy`, `y_train.npy`, etc.).
+  2. Derive `aqi_target_valid` mask strictly prior to imputation so imputed AQI is never used as ground truth.
+  3. Apply per-city forward-fill followed by train-only median imputation (`city_forward_fill_then_train_median`).
+  4. Fit `StandardScaler` (12 pollutants + separate `target_scaler` for `AQI`) strictly on the training partition; serialize canonical bundle to `data/artifacts/preprocessing/scaler.joblib` (with raw feature scaler backup in `artifacts/scalers/scaler.joblib`).
+* **Deliverables:** `backend/app/data/preprocessing*.py`, `scripts/run_preprocessing.py`, `data/processed/{train,val,test}_city_day.parquet`, and preprocessing metadata/scaler artifacts.
 * **Dependencies:** Milestone 3.
-* **Completion Criteria:** Zero temporal leakage across partition boundaries; sliding windows verified via automated tests.
+* **Completion Criteria:** Zero temporal leakage within city timelines; zero post-imputation NaNs across all splits; `aqi_target_valid` preserved.
 
 ---
 
-### Milestone 5 — Forecasting Models
-* **Status:** `Pending`
-* **Objective:** Implement and train baseline tabular and sequential deep-learning architectures.
+### Milestone 5 — Feature Engineering and Sequence Generation
+* **Status:** `Complete` *(known boundary-reset & calendar-continuity caveats documented in `data/README.md`)*
+* **Objective:** Build the 82-feature engineering pipeline and construct 30-day supervised lookback sequences mapped to authentic next-day AQI targets.
 * **Key Tasks:**
-  1. Train tabular baselines (XGBoost, LightGBM) on flattened sequence and lag features.
-  2. Implement PyTorch DataLoader pipelines with batching and memory pinning.
-  3. Implement and train standard LSTM baseline (`src/models/lstm.py`).
-  4. Implement and train Bidirectional LSTM baseline (`src/models/bilstm.py`).
-  5. Implement and train Transformer Encoder baseline (`src/models/transformer.py`).
-  6. Implement hybrid 1D-CNN + BiLSTM architecture (`src/models/cnn_bilstm.py`).
-* **Deliverables:** Serialized baseline checkpoints in `artifacts/checkpoints/`.
+  1. Compute 8 cyclical calendar features, 12 lags, 28 rolling stats, 15 rates of change (ROC), and 6 volatility features alongside 13 base standardized channels (**82 features total**).
+  2. Fit `StandardScaler` on the 61 continuous engineered features strictly on the training partition.
+  3. Generate 30-day lookback windows ($T=30$) mapped to $\text{AQI}_{t+1}$ using `continuous_history` boundary mode and strict `aqi_target_valid == True` filtering.
+  4. Export `.pt` and `.npz` sequence bundles plus `feature_scaler.joblib`, `sequence_features.json`, and `sequence_metadata.json`.
+* **Deliverables:** `backend/app/data/feature*.py`, `backend/app/data/sequence*.py`, `scripts/build_sequences.py`, `data/processed/sequences/*.{pt,npz}`, and `data/artifacts/sequences/`.
 * **Dependencies:** Milestone 4.
-* **Completion Criteria:** All baseline models achieve training convergence and generate valid scalar predictions.
+* **Completion Criteria:** Tensor shapes verified (`(15852, 30, 82)`, `(4261, 30, 82)`, `(4312, 30, 82)`); zero NaNs/Infs; all targets verified authentic.
 
 ---
 
-### Milestone 6 — Attention and Fuzzy Intelligence
-* **Status:** `Pending`
-* **Objective:** Integrate temporal attention and develop the proposed fuzzy logic-modulated attention mechanism.
+### Milestone 6 — Baseline Machine Learning Models
+* **Status:** `Implemented (Not Executed)`
+* **Objective:** Implement, tune (validation only), and evaluate XGBoost and LightGBM tabular baselines on flattened 30×82 sequences (**2,460 features**).
 * **Key Tasks:**
-  1. Implement Bahdanau-style temporal attention over BiLSTM hidden states (`src/models/attention.py`).
-  2. Implement fuzzy membership functions (Gaussian, Trapezoidal) for pollutant rate-of-change inputs (`src/fuzzy/membership.py`).
-  3. Implement fuzzy rule aggregation to compute temporal volatility multipliers $\gamma_t \in [0.5, 2.0]$.
-  4. Modulate temporal attention energies ($\tilde{e}_t = e_t \cdot \gamma_t$) and normalize via softmax.
-  5. Train and serialize the flagship `cnn_bilstm_fuzzy_attn.pt` model.
-* **Deliverables:** `src/fuzzy/`, `src/models/fuzzy_attention_model.py`, and trained model weights.
+  1. Load 30-day tensors and deterministically flatten `(N, 30, 82)` → `(N, 2460)` (`t-29__...` through `t-0__...`).
+  2. Implement XGBoost and LightGBM wrappers with validation early stopping and joblib persistence.
+  3. Implement controlled validation-only hyperparameter tuning.
+  4. Evaluate regression (RMSE, MAE, $R^2$, MAPE) and CPCB NAQI metrics (Accuracy, Macro F1, Severe Recall) and generate diagnostic plots.
+* **Deliverables:** `backend/app/models/`, `backend/app/evaluation/`, `scripts/train_baseline.py`, `scripts/plot_baselines.py`, `docs/milestones/milestone_6_baselines.md`.
+* **Standardized Outputs (on execution):** `artifacts/checkpoints/baselines/`, `artifacts/metrics/baselines/`, `outputs/baselines/predictions/`, `outputs/baselines/figures/`.
 * **Dependencies:** Milestone 5.
-* **Completion Criteria:** Attention weights satisfy $\sum \alpha_t = 1.0$; fuzzy multipliers dynamically scale during high $\text{ROC}$ periods.
+* **Completion Criteria:** Both baselines trained, tuned, and evaluated with reproducible artifacts saved.
 
 ---
 
-### Milestone 7 — Evaluation and Explainability
-* **Status:** `Pending`
-* **Objective:** Conduct rigorous multi-model benchmarking, execute systematic ablation experiments, and build explainability modules.
+### Milestone 7 — Advanced Forecasting Models
+* **Status:** `Not Started`
+* **Objective:** Implement and train sequential deep-learning baselines, temporal attention, and the proposed fuzzy logic-modulated attention hybrid.
 * **Key Tasks:**
-  1. Evaluate all 8 model families on the held-out test partition.
-  2. Compute regression metrics (RMSE, MAE, $R^2$, MAPE) and classification metrics (NAQI Accuracy, Macro F1, Severe Recall).
-  3. Execute ablation grid (isolating Conv1D, BiLSTM, Attention, and Fuzzy ROC contributions).
-  4. Implement feature attribution (Integrated Gradients / Permutation Importance) and temporal attention extractors.
-  5. Implement counterfactual What-If scenario simulation engine.
-* **Deliverables:** `reports/benchmark_summary.json`, `reports/ablation_study.json`, and `src/xai/`.
+  1. Implement PyTorch `Dataset`/`DataLoader` pipeline and reusable training/checkpointing loop.
+  2. Implement and train LSTM, BiLSTM, Transformer Encoder, and hybrid 1D-CNN + BiLSTM baselines.
+  3. Implement Bahdanau-style temporal attention over BiLSTM hidden states.
+  4. Implement fuzzy membership functions (Gaussian, Trapezoidal) and rule aggregation over pollutant ROC dynamics *(requires raw/unstandardized ROC or recalibrated thresholds — see `data/README.md`)*.
+  5. Train and serialize `cnn_bilstm_fuzzy_attn.pt` into `artifacts/checkpoints/`.
+* **Deliverables:** PyTorch model modules under `backend/app/models/`, `backend/app/fuzzy/`, and trained checkpoints in `artifacts/checkpoints/`.
 * **Dependencies:** Milestone 6.
-* **Completion Criteria:** Complete benchmark comparison generated with zero missing test evaluations.
+* **Completion Criteria:** All 6 DL architectures converge cleanly; attention weights satisfy $\sum \alpha_t = 1.0$; fuzzy multipliers respond dynamically to ROC surges.
 
 ---
 
-### Milestone 8 — Application Integration
-* **Status:** `Pending`
-* **Objective:** Expose trained models through the FastAPI backend and connect all 9 analytical views in the Next.js dashboard.
+### Milestone 8 — Evaluation and Explainability
+* **Status:** `Partially Complete` *(shared regression/NAQI metrics & plotting utilities exist from M6; XAI & ablations not started)*
+* **Objective:** Conduct rigorous 8-model benchmarking, systematic ablation experiments, error analysis, and explainability attribution.
 * **Key Tasks:**
-  1. Implement in-memory `ModelRegistry` in FastAPI to serve trained PyTorch and GBDT models.
-  2. Implement prediction, forecast, metrics, explainability, fuzzy analysis, and simulation endpoints under `/api/v1`.
-  3. Build full Next.js UI views (Overview, Air Quality Map, Forecast Studio, Model Lab, Explainability, Fuzzy Intelligence, What-If Simulator, Data Explorer, System).
-  4. Connect frontend components to backend endpoints via typed API client.
-* **Deliverables:** Fully integrated web dashboard and operational REST API.
+  1. Evaluate all 8 model families on the held-out test partition using unified metrics (RMSE, MAE, $R^2$, MAPE, NAQI Accuracy, Macro F1, Severe Recall).
+  2. Execute ablation grid isolating Conv1D, BiLSTM, Temporal Attention, and Fuzzy ROC contributions.
+  3. Implement SHAP / Integrated Gradients / permutation importance, attention weight extraction, and subgroup error analysis (by city and NAQI bucket).
+  4. Implement counterfactual What-If scenario simulation engine.
+* **Deliverables:** `backend/app/xai/`, `artifacts/metrics/benchmark_summary.json`, `artifacts/metrics/ablation_study.json`, and analysis reports under `outputs/`.
 * **Dependencies:** Milestone 7.
-* **Completion Criteria:** All 9 dashboard pages display live backend data; end-to-end prediction flow executes in $< 200\,\text{ms}$.
+* **Completion Criteria:** Complete 8-model benchmark and ablation matrix generated with zero missing test evaluations.
 
 ---
 
-### Milestone 9 — Deployment and Validation
-* **Status:** `Pending`
-* **Objective:** Execute full system integration testing, optimize container builds, and prepare production deployment artifacts.
+### Milestone 9 — Application Integration and Deployment
+* **Status:** `Not Started` *(FastAPI core + Next.js dev shell exist from M2)*
+* **Objective:** Expose trained models through FastAPI endpoints, connect all 9 analytical dashboard views, run E2E validation, and verify containerized deployment.
 * **Key Tasks:**
-  1. Author end-to-end integration test suite (`tests/test_e2e.py`).
-  2. Optimize Docker multi-stage build layers for minimal image size.
-  3. Validate container networking, volume mounts, and service health checks via Docker Compose.
-  4. Document deployment procedures and environment configuration.
-* **Deliverables:** Validated Docker Compose deployment, comprehensive test logs, and final documentation.
+  1. Implement in-memory `ModelRegistry` and prediction, forecast, metrics, explainability, fuzzy analysis, and simulation endpoints under `/api/v1`.
+  2. Build full Next.js UI views (Overview, Map, Forecast Studio, Model Lab, Explainability, Fuzzy Intelligence, What-If Simulator, Data Explorer, System).
+  3. Connect frontend components via typed API client and integrate map engine.
+  4. Author end-to-end integration tests (`tests/test_e2e.py`) and verify `docker compose up --build`.
+* **Deliverables:** Fully integrated web dashboard, operational REST API, validated Docker Compose stack, and E2E test suite.
 * **Dependencies:** Milestone 8.
-* **Completion Criteria:** Single command `docker compose up --build` brings up healthy frontend and backend services; all integration tests pass.
+* **Completion Criteria:** All 9 dashboard pages render live backend data; `docker compose up --build` starts healthy services; all E2E tests pass.
 
 ---
 
@@ -164,9 +161,10 @@ The following architectural and methodological choices are tracked for empirical
 
 | Decision ID | Topic | Options Evaluated | Target Milestone | Rationale & Resolution Criteria |
 | :--- | :--- | :--- | :--- | :--- |
-| **DEC-01** | Feature Scaler Selection | `RobustScaler` vs `MinMaxScaler` | Milestone 4 | Evaluate whether `RobustScaler` better preserves extreme upper-tail pollution peaks without compressing standard values. |
-| **DEC-02** | Imputation Strategy for Volatiles | Spline Interpolation vs Iterative Imputer (MICE) vs Zero-masking | Milestone 4 | Compare reconstruction error on artificially masked test intervals for volatile organic compounds. |
-| **DEC-03** | Loss Function Selection | MSE vs Huber Loss vs Quantile Loss | Milestone 5 | Huber loss provides robust quadratic behavior for standard errors and linear penalty for extreme outliers, preventing gradient explosion. |
-| **DEC-04** | Fuzzy Membership Adaptation | Fixed Expert Curves vs Learnable Parameters | Milestone 6 | Benchmark fixed Gaussian/Trapezoidal sets against backpropagation-updated membership parameters. |
-| **DEC-05** | Map Rendering Engine | MapLibre GL JS vs Leaflet | Milestone 8 | MapLibre provides superior vector performance for national coordinates; Leaflet offers zero-dependency simplicity. |
-| **DEC-06** | Scenario State Storage | In-memory cache vs Embedded SQLite | Milestone 8 | SQLite provides zero-configuration local persistence for user-created What-If scenarios without external database daemons. |
+| **DEC-01** | Feature Scaler Selection | `StandardScaler` (implemented) vs `RobustScaler` / `MinMaxScaler` | Milestone 4 | Currently implemented with `StandardScaler` (train-only). Revisit empirically if extreme outliers (e.g., `AQI` max 2049) degrade DL training. |
+| **DEC-02** | Imputation Strategy | `city_forward_fill_then_train_median` (implemented) vs Interpolation / MICE | Milestone 4 | Currently implemented with per-city ffill + train median; evaluate boundary continuity and high-missingness volatiles (`Xylene` 61%). |
+| **DEC-03** | Loss Function Selection | MSE vs Huber Loss vs Quantile Loss | Milestone 7 | Huber loss provides robust quadratic behavior for standard errors and linear penalty for extreme outliers, preventing gradient explosion. |
+| **DEC-04** | Fuzzy Membership Adaptation | Fixed Expert Curves vs Learnable Parameters (raw vs scaled ROC) | Milestone 7 | Benchmark fixed vs learnable curves; requires unstandardized ROC inputs or recalibrated thresholds. |
+| **DEC-05** | Map Rendering Engine | MapLibre GL JS vs Leaflet | Milestone 9 | MapLibre provides superior vector performance for national coordinates; Leaflet offers zero-dependency simplicity. |
+| **DEC-06** | Scenario State Storage | In-memory cache vs Embedded SQLite | Milestone 9 | SQLite provides zero-configuration local persistence for user-created What-If scenarios without external database daemons. |
+| **DEC-07** | M5 Boundary & Continuity | Per-split features vs continuous pre-split backward features; calendar gaps | Milestone 5 / 7 | Documented in `data/README.md`; decide whether to regenerate sequences with continuous backward history and calendar-gap checks before DL training. |

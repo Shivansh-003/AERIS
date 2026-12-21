@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import {
-  Activity,
   CheckCircle2,
   Layers,
   Server,
@@ -135,19 +134,19 @@ export default function HomePage() {
 
             <div className="mt-4 space-y-2 text-xs">
               <div className="flex items-center justify-between p-2 rounded-md bg-emerald-950/20 border border-emerald-800/30">
-                <span className="font-semibold text-emerald-300">M1: Project Foundation</span>
+                <span className="font-semibold text-emerald-300">M1–M5: Foundation & Data Pipeline</span>
                 <span className="text-[10px] text-emerald-400 font-bold">COMPLETE</span>
               </div>
-              <div className="flex items-center justify-between p-2 rounded-md bg-emerald-950/20 border border-emerald-800/30">
-                <span className="font-semibold text-emerald-300">M2: App Infrastructure</span>
-                <span className="text-[10px] text-emerald-400 font-bold">COMPLETE</span>
-              </div>
-              <div className="flex items-center justify-between p-2 rounded-md bg-cyan-950/30 border border-cyan-800/40">
-                <span className="font-semibold text-cyan-300">M3: Data Ingestion & Checks</span>
-                <span className="text-[10px] text-cyan-400 font-bold">NEXT</span>
+              <div className="flex items-center justify-between p-2 rounded-md bg-amber-950/20 border border-amber-800/30">
+                <span className="font-semibold text-amber-300">M6: Baseline ML (XGBoost / LightGBM)</span>
+                <span className="text-[10px] text-amber-400 font-bold">CODE READY</span>
               </div>
               <div className="flex items-center justify-between p-2 rounded-md bg-slate-950/40 border border-slate-800/40 text-slate-400">
-                <span>M4–M9: Models, XAI & Serving</span>
+                <span>M7: Advanced DL & Fuzzy Attention</span>
+                <span className="text-[10px] text-slate-500">NOT STARTED</span>
+              </div>
+              <div className="flex items-center justify-between p-2 rounded-md bg-slate-950/40 border border-slate-800/40 text-slate-400">
+                <span>M8–M9: XAI, API & Dashboard</span>
                 <span className="text-[10px] text-slate-500">PLANNED</span>
               </div>
             </div>

@@ -43,7 +43,9 @@ To ensure zero future-to-past data leakage:
   * $\text{Train: } [T_0, T_{70\%}]$
   * $\text{Validation: } [T_{70\%} + 1, T_{85\%}]$
   * $\text{Test: } [T_{85\%} + 1, T_{100\%}]$
-* **Window Generation Across Boundaries:** Windows are generated strictly within each partition. No 30-day window is permitted to cross partition boundaries (e.g., a window cannot start in Train and end in Validation).
+* **Window Generation Across Boundaries:**
+  * *Original strict specification:* Isolated partitions (no window crosses split boundaries).
+  * *Implemented Milestone 5 default (`continuous_history`):* Target indices stay strictly inside their assigned partition (`val` / `test`), while 30-day lookback inputs may read strictly *past* historical rows from preceding splits within the same city. This avoids discarding early partition days (or yielding zero val/test samples for short-history cities like Aizawl, Kochi, and Ernakulam) without accessing future data. *(Known boundary-reset caveat documented in `data/README.md`.)*
 
 ---
 
@@ -153,7 +155,7 @@ In historical preliminary studies on Indian city air quality subsets, hybrid arc
 | :--- | :--- | :--- | :--- |
 | **Data Partitioning** | Random or unisolated city slicing | Strict chronological split (70/15/15) strictly per city; zero window crossing | Verify no sample in test set precedes train timestamp or shares window across boundary |
 | **Feature Scaling** | Global scaling across all data | Scalers fitted strictly on Train split; serialized and applied to Val/Test | Assert `scaler.fit` is called solely on $X_{\text{train}}$ |
-| **Missing Imputation** | Naive global mean/zero replacement | City-aware local linear interpolation ($\le 5\text{ days}$) + forward/backward padding | Audit reconstruction error on artificially masked segments |
+| **Missing Imputation** | Naive global mean/zero replacement | City-aware forward-fill + train-only median (`city_forward_fill_then_train_median`, implemented) | Audit reconstruction error and boundary discontinuities |
 | **Imbalance on Peaks** | Standard MSE loss smoothing out Severe peaks | Huber Loss / Smooth L1 Loss with optional upper-tail category penalty | Compare Severe bucket recall ($AQI > 400$) across loss variants |
 | **Fuzzy Membership** | Fixed arbitrary manual thresholds | Parameterized Gaussian & Trapezoidal sets calibrated against empirical ROC percentiles | Validate membership curves on empirical training distribution |
 | **Explainability** | Black-box output with no attention inspection | Temporal attention weight extraction + SHAP / Integrated Gradients feature attributions | Inspect attention heatmaps during recorded high-pollution events |

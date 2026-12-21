@@ -10,3 +10,6 @@ Core technical documentation files are located at the root of the repository:
 * `MODEL_SPECIFICATION.md` — Mathematical formulations for 8 model families and fuzzy attention.
 * `API_SPECIFICATION.md` — OpenAPI 3.1 REST contracts.
 * `DASHBOARD_SPECIFICATION.md` — User interface design and analytical view specifications.
+
+Milestone-specific documentation under `docs/milestones/`:
+* [milestone_6_baselines.md](milestones/milestone_6_baselines.md) — Milestone 6 tabular GBDT baselines (XGBoost & LightGBM) design, flattened 2,460-feature contract, manual workflow, and standardized output locations.

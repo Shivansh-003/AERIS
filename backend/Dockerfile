@@ -34,8 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /root/.local /root/.local
 COPY backend/ /app/backend/
-COPY data/ /app/data/
-COPY artifacts/ /app/artifacts/
+RUN mkdir -p /app/data /app/artifacts
 
 EXPOSE 8000
 

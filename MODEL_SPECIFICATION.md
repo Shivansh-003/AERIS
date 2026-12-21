@@ -11,13 +11,20 @@ All sequential deep learning models and tabular baselines operate on a standardi
 ### Primary Input Tensor Contract (Sequential DL)
 * **Tensor Shape:** $\mathbf{X} \in \mathbb{R}^{B \times T \times D}$
   * $B$: Batch size (e.g., 32, 64, 128 during training; 1 during real-time single-window inference).
-  * $T$: Temporal sequence length / Lookback window ($T = 30$ consecutive days).
-  * $D$: Feature dimension ($D = 18$ normalized features: 12 raw pollutant/AQI features + 4 rate-of-change features + 2 cyclic time features).
+  * $T$: Temporal sequence length / Lookback window ($T = 30$ consecutive observations).
+  * $D$: Implemented feature dimension ($D = 82$ channels per timestep):
+    * 13 base standardized channels (12 pollutants + `scaled_AQI`, scaled via train-only `StandardScaler`)
+    * 8 cyclical calendar encodings (`sin`/`cos` for day-of-week, month, day-of-year, season)
+    * 12 backward lag features (`[1, 3, 7]` days for `PM2.5`, `PM10`, `NO2`, `AQI`)
+    * 28 backward rolling statistics (means `[3, 7, 14]`, stds `[7, 14]`, min/max `[7]` for `PM2.5`, `PM10`, `NO2`, `AQI`)
+    * 15 backward rate-of-change (ROC) features (`[1, 3, 7]` days for `PM2.5`, `PM10`, `NO2`, `CO`, `AQI`)
+    * 6 backward volatility ratios (`CV` over `[7, 14]` days for `PM2.5`, `PM10`, `AQI`)
+    *(Note: Early design drafts assumed $D = 18$; the implemented Milestone 5 pipeline produces $D = 82$. The 61 continuous engineered features are standardized via a train-only `StandardScaler`.)*
 
 ### Flattened Input Contract (Tabular Baselines: XGBoost / LightGBM)
-* **Feature Vector Shape:** $\mathbf{X}_{\text{flat}} \in \mathbb{R}^{B \times (T \cdot D + K)}$
-  * Flattened raw window ($30 \times D = 540$ features).
-  * Aggregated summary features ($K = 36$: 7-day and 14-day rolling mean, min, max, std of critical pollutants).
+* **Feature Vector Shape:** $\mathbf{X}_{\text{flat}} \in \mathbb{R}^{B \times (T \cdot D)}$
+  * Deterministically flattened 30-day window: $30 \times 82 = \mathbf{2{,}460}$ tabular features per sample (`t-29__...` through `t-0__...`).
+  * No separate summary append vector is added because rolling/lag/ROC/volatility statistics are already embedded in the 82 channels.
 
 ### Target Tensor Contract
 * **Continuous Output Shape:** $\widehat{\mathbf{Y}} \in \mathbb{R}^{B \times 1}$ (Continuous predicted AQI for day $t+1$).
@@ -28,7 +35,7 @@ All sequential deep learning models and tabular baselines operate on a standardi
 ## 2. Model 1: XGBoost Baseline
 
 * **Purpose:** High-performance gradient boosted decision tree baseline for tabularized time-series forecasting.
-* **Input Format:** Flattened 2D feature matrix $(B, 576)$.
+* **Input Format:** Flattened 2D feature matrix $(B, 2460)$.
 * **Output Format:** Continuous scalar $(B, 1)$.
 * **Architecture:** Ensemble of gradient-boosted regression trees.
 * **Provisional Hyperparameters:**
@@ -39,15 +46,15 @@ All sequential deep learning models and tabular baselines operate on a standardi
   * `colsample_bytree`: 0.8
   * `tree_method`: `hist`
 * **Loss Function:** Squared Error ($L_2$) / Huber Objective.
-* **Training Strategy:** 5-fold expanding window cross-validation or strict chronological train/val split with 20-round early stopping.
-* **Checkpoint Format:** `xgboost_baseline.joblib` containing model weights and feature column indices.
+* **Training Strategy:** Strict chronological train/val/test split with 25-round validation early stopping.
+* **Checkpoint Format:** `artifacts/checkpoints/baselines/xgboost_baseline.joblib` containing model weights and feature column indices.
 
 ---
 
 ## 3. Model 2: LightGBM Baseline
 
 * **Purpose:** Fast, leaf-wise gradient boosting baseline providing efficient feature splitting.
-* **Input Format:** Flattened 2D feature matrix $(B, 576)$.
+* **Input Format:** Flattened 2D feature matrix $(B, 2460)$.
 * **Output Format:** Continuous scalar $(B, 1)$.
 * **Architecture:** Leaf-wise (best-first) gradient-boosted tree ensemble.
 * **Provisional Hyperparameters:**
@@ -58,7 +65,7 @@ All sequential deep learning models and tabular baselines operate on a standardi
   * `feature_fraction`: 0.8
 * **Loss Function:** Huber / L1 Loss.
 * **Training Strategy:** Chronological split with early stopping on validation RMSE.
-* **Checkpoint Format:** `lightgbm_baseline.joblib`.
+* **Checkpoint Format:** `artifacts/checkpoints/baselines/lightgbm_baseline.joblib`.
 
 ---
 
@@ -178,6 +185,9 @@ flowchart TD
     Context --> FC["Dense(64) → ReLU → Linear(1) → Predicted AQI"]
 ```
 
+> [!IMPORTANT] ROC Scaling Note for Implementation (Milestone 7)
+> The Milestone 5 feature pipeline (`backend/app/data/features.py`) standardizes engineered ROC channels with `StandardScaler`. Because the membership thresholds below (`[0.05, 0.15, 0.30, 0.45]`, sigmoid centered at `0.35`) are defined on **unstandardized relative ROC**, Milestone 7 must either compute raw ROC from unscaled concentrations/inverse-transform the scaled channels, or recalibrate membership thresholds against the standardized training distribution.
+
 ### Detailed 6-Step Mathematical Formulation
 
 #### Step 1: Input Signals
@@ -217,10 +227,10 @@ $$\widehat{\text{AQI}}_{t+1} = \mathbf{W}_2 \left(\text{ReLU}(\mathbf{W}_1 \math
 
 | Module / Layer | Input Shape | Output Shape | Parameters / Dimension |
 | :--- | :--- | :--- | :--- |
-| **Input Batch** | — | $(B, 30, 18)$ | 18 features, 30 days |
-| **Conv1D Layer** | $(B, 18, 30)$ | $(B, 64, 30)$ | $k=3, s=1, p=1$ |
+| **Input Batch** | — | $(B, 30, 82)$ | 82 features, 30 days |
+| **Conv1D Layer** | $(B, 82, 30)$ | $(B, 64, 30)$ | $k=3, s=1, p=1$ |
 | **BiLSTM Layer** | $(B, 30, 64)$ | $(B, 30, 128)$ | $H=64$ per direction |
-| **Fuzzy ROC Engine** | $(B, 30, 18)$ | $(B, 30, 1)$ | Membership multipliers $\gamma_t$ |
+| **Fuzzy ROC Engine** | $(B, 30, 82)$ | $(B, 30, 1)$ | Membership multipliers $\gamma_t$ |
 | **Fuzzy Attention Head** | $(B, 30, 128) \times (B, 30, 1)$ | $(B, 30)$ | Normalized weights $\tilde{\alpha}_t$ |
 | **Context Vector** | $(B, 30, 128) \times (B, 30)$ | $(B, 128)$ | Weighted sum $\sum \tilde{\alpha}_t \mathbf{h}_t$ |
 | **Dense Projection** | $(B, 128)$ | $(B, 64)$ | Linear + LayerNorm + ReLU |

@@ -146,10 +146,13 @@ The dataset comprises 12 primary ambient air pollutant measurements and composit
 | `AQI` | Composite Air Quality Index | Dimensionless (0–500+) | Historical Feature & Target |
 | `AQI_Bucket` | Indian National AQI Category | Categorical | Ground-truth bucket label |
 
-*Engineered Features (Generated during Preprocessing):*
-* First-order rate-of-change ($\text{ROC}$): $\Delta X_t = X_t - X_{t-1}$ for major pollutants.
-* 7-day and 14-day rolling means and standard deviations.
-* Cyclic temporal encodings: Day of year, month of year ($\sin/\cos$ transformations).
+*Engineered Features (Generated during Milestone 5 — 82 total channels):*
+* 13 base standardized channels (12 pollutants + `scaled_AQI` via train-only `StandardScaler`).
+* 8 cyclical temporal encodings: day of week, month, day of year, and season (`sin`/`cos`).
+* 12 backward lag features (`[1, 3, 7]` days for `PM2.5`, `PM10`, `NO2`, `AQI`).
+* 28 backward rolling statistics (means `[3, 7, 14]`, stds `[7, 14]`, min/max `[7]` for `PM2.5`, `PM10`, `NO2`, `AQI`).
+* 15 backward rate-of-change (ROC) features (`[1, 3, 7]` days for `PM2.5`, `PM10`, `NO2`, `CO`, `AQI`).
+* 6 backward volatility ratios (coefficient of variation over `[7, 14]` days for `PM2.5`, `PM10`, `AQI`).
 
 ---
 
@@ -172,7 +175,7 @@ The dataset comprises 12 primary ambient air pollutant measurements and composit
 
 * **City-Isolated Sliding Windows:** For each individual city, observations are sorted chronologically. A sliding window of length $L = 30$ days is extracted to predict day $t+1$.
 * **Boundary Integrity:** Windows are generated strictly within individual city boundaries; sequences never cross city boundaries.
-* **Split Boundary Isolation:** Windows are formed within their respective data splits (Train, Validation, Test) to guarantee that no window spans across the partition boundaries, eliminating temporal lookahead bias.
+* **Split Boundary Isolation:** In the implemented `continuous_history` mode (`SequenceConfig.boundary_mode`), target indices remain strictly isolated within their assigned split (Train, Validation, Test) and filtered to authentic observed CPCB AQI (`aqi_target_valid == True`). Lookback windows may read strictly preceding (past) observations within the same city across split boundaries to prevent zero-sample splits for short-history cities; no future data is accessed. (`isolated_partition` mode is also available as an option; see `data/README.md` for known M5 boundary-reset and calendar-continuity caveats.)
 
 ---
 

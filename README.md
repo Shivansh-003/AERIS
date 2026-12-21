@@ -57,23 +57,23 @@ flowchart TD
     subgraph Service ["Backend — FastAPI Service (/api/v1)"]
         Router["API Gateway / Routers\n(Implemented: /health | Planned: /predict, /forecast, /explain, /simulate)"]
         CoreConfig["Core App Config & Error Handlers\n(RFC 7807 Problem Details)"]
-        ModelRegistry["Model Registry & In-Memory Cache\n(Planned for Milestone 8)"]
+        ModelRegistry["Model Registry & In-Memory Cache\n(Planned for Milestone 9)"]
         Router --> CoreConfig
         Router --> ModelRegistry
     end
 
-    subgraph ML ["Machine Learning Pipeline (Planned)"]
-        DataEng["Data Ingestion & Sequence Generator\n(30-day Lookback Windows)"]
-        Models["Model Suite (8 Families)\n(XGBoost, BiLSTM, CNN-BiLSTM, Fuzzy Attention)"]
-        FuzzyEngine["Fuzzy Logic Engine\n(Gaussian/Trapezoidal ROC Modulators)"]
+    subgraph ML ["Machine Learning Pipeline (M3–M6 Code Ready | M7 Planned)"]
+        DataEng["Data Ingestion, Preprocessing & Sequence Generator\n(30-day × 82-feature Lookback Windows)"]
+        Models["Model Suite (8 Families)\n(M6 Code Ready: XGBoost/LightGBM | M7 Planned: DL & Fuzzy Attn)"]
+        FuzzyEngine["Fuzzy Logic Engine\n(Planned for Milestone 7)"]
         DataEng --> Models
         FuzzyEngine --> Models
         Models --> ModelRegistry
     end
 
     subgraph Storage ["Storage & Artifacts"]
-        DataStore["Data Lake\n(data/raw, data/processed)"]
-        ArtifactStore["Artifact Registry\n(artifacts/checkpoints, artifacts/scalers)"]
+        DataStore["Data Lake\n(data/raw, data/processed, data/artifacts)"]
+        ArtifactStore["Artifact Registry\n(artifacts/checkpoints, artifacts/metrics, artifacts/scalers)"]
     end
 
     APIClient <--> |HTTP / JSON REST API| Router
@@ -81,19 +81,20 @@ flowchart TD
     Models --> Storage
 ```
 
-*Note: The frontend development shell, FastAPI core, configuration, error handling, Docker configuration, and the `/api/v1/health` endpoint are fully operational. Data pipelines, ML model training, and advanced analytical views are planned in subsequent milestones.*
+*Note: Milestones 1–5 (foundation, FastAPI/Next.js scaffolding, data ingestion/EDA, preprocessing, and 82-feature 30-day sequence generation) are implemented with generated data artifacts. Milestone 6 (XGBoost & LightGBM baselines) is implemented in code but not yet executed. Milestones 7–9 (deep learning, fuzzy attention, XAI/ablations, full API/dashboard integration, and deployment verification) are planned.*
 
 ---
 
 ## Forecasting Methodology
 
-The planned research and forecasting methodology comprises:
+The implemented data pipeline and planned research methodology comprise:
 
-* **Dataset:** Historical multi-city daily air quality records compiled from Central Pollution Control Board (CPCB) monitoring stations across India.
-* **Lookback Window:** A sliding window of 30 consecutive calendar days ($T=30$) containing normalized multi-pollutant features and temporal encodings.
-* **Prediction Target:** Continuous scalar $\text{AQI}_{t+1}$ on the subsequent day, categorized post-prediction into standard Indian National AQI (NAQI) hazard buckets.
-* **Leak-Free Partitioning:** Chronological splitting (70% Train, 15% Validation, 15% Test) performed strictly within individual cities. Feature scalers are fitted exclusively on the training partition.
-* **Evaluation Metrics:** Regression performance evaluated via RMSE, MAE, $R^2$, and MAPE. Categorical accuracy evaluated via Macro F1, overall accuracy, and Severe-bucket recall.
+* **Dataset:** Historical multi-city daily air quality records (`city_day.csv`, 29,531 rows across 26 Indian cities, 2015–2020) compiled from Central Pollution Control Board (CPCB) monitoring stations.
+* **Lookback Window:** A sliding window of 30 consecutive observations ($T=30$) with **82 engineered feature channels** per timestep (13 base standardized pollutants + `AQI`, 8 cyclical calendar features, 12 lags, 28 rolling statistics, 15 rates of change, and 6 volatility ratios). Flattened tabular baselines (Milestone 6) consume **2,460 features** ($30 \times 82$).
+* **Prediction Target:** Continuous scalar $\text{AQI}_{t+1}$ on the subsequent row/day, filtered strictly to authentic observed CPCB readings (`aqi_target_valid == True`) and categorized post-prediction into standard Indian National AQI (NAQI) hazard buckets.
+* **Leak-Free Partitioning & Preprocessing:** Chronological splitting (70% Train, 15% Validation, 15% Test) performed strictly within individual cities. Imputation uses per-city forward-fill followed by training-only medians (`city_forward_fill_then_train_median`). `StandardScaler` instances for base features, target `AQI`, and continuous engineered features are fitted exclusively on the training partition.
+* **Sequence Boundary Policy:** `continuous_history` mode uses preceding chronological history within each city to form 30-day lookback windows for validation/test targets without accessing future data. *(See `data/README.md` for known M5 boundary-reset and calendar-continuity caveats.)*
+* **Evaluation Metrics:** Regression performance evaluated via RMSE, MAE, $R^2$, and MAPE. Categorical accuracy evaluated via overall accuracy, Macro F1, and Severe-bucket recall.
 
 ---
 
@@ -116,24 +117,34 @@ AERIS/
 │   │   ├── core/                 # App configuration, logging, and errors
 │   │   ├── schemas/              # Pydantic v2 request/response models
 │   │   ├── services/             # Business logic (forecasting, fuzzy, XAI)
-│   │   ├── data/                 # Ingestion and sequence generation
+│   │   ├── data/                 # Ingestion, EDA, preprocessing, features, sequences
+│   │   ├── models/               # Tabular GBDT baselines (XGBoost, LightGBM, tuning)
+│   │   ├── evaluation/           # Regression/NAQI metrics, predictions, plotting
 │   │   └── main.py               # Application factory and lifespan
-│   ├── tests/                    # Pytest test suite
-│   ├── requirements.txt          # Pinned Python dependencies
+│   ├── tests/                    # Pytest test suite (56 tests across 6 modules)
+│   ├── requirements.txt          # Python dependencies
 │   ├── pyproject.toml            # Backend package configuration
 │   └── Dockerfile                # Multi-stage backend Dockerfile
 │
-├── data/                         # Dataset storage (git-ignored)
+├── data/                         # Dataset storage (raw/processed/tensors git-ignored)
 │   ├── raw/                      # Raw CPCB city_day.csv
-│   └── processed/                # Processed Parquet tables & tensors
+│   ├── processed/                # Processed Parquet splits & 30-day tensors (.pt/.npz)
+│   ├── artifacts/                # Canonical scalers, feature inventory & metadata
+│   └── metadata/                 # Dataset profile & mirrored metadata JSONs
 │
 ├── artifacts/                    # Serialized models & metrics (git-ignored)
-│   ├── scalers/                  # Fitted feature scalers (.joblib)
-│   ├── checkpoints/              # Model weights (.pt, .joblib)
-│   └── metrics/                  # Benchmark JSON summaries
+│   ├── scalers/                  # Backup raw feature scaler (.joblib)
+│   ├── checkpoints/baselines/    # Trained baseline weights (.joblib) — generated on run
+│   └── metrics/baselines/        # Benchmark JSON/CSV summaries — generated on run
 │
-├── docs/                         # Technical documentation & guides
-├── scripts/                      # Utility scripts
+├── outputs/                      # Diagnostic outputs & figures
+│   ├── eda/                      # EDA JSON report and 9 figures
+│   └── baselines/                # Baseline prediction CSVs & plots (git-ignored)
+│
+├── docs/                         # Technical documentation & milestone notes
+│   └── milestones/               # Detailed milestone documentation (e.g., M6)
+├── notebooks/                    # Exploratory analysis notebook
+├── scripts/                      # Pipeline & training CLI scripts
 ├── docker-compose.yml            # Multi-service container orchestration
 ├── .env.example                  # Environment template
 ├── .gitignore                    # Git ignore rules
@@ -155,14 +166,14 @@ AERIS/
 | Milestone | Description | Status |
 | :--- | :--- | :---: |
 | **Milestone 1 — Project Foundation** | Requirements, architecture, model math, API contracts, UI blueprints | **Complete** |
-| **Milestone 2 — Application Infrastructure** | Monorepo structure, FastAPI core, Next.js dev shell, tests, Docker config | **Complete** |
-| **Milestone 3 — Data Acquisition & Validation** | Ingestion pipeline, schema validation, data profiling | *Next / Pending* |
-| **Milestone 4 — Data Preparation** | Leak-free splitting, missing value imputation, 30-day sequence builder | *Pending* |
-| **Milestone 5 — Forecasting Models** | Tabular baselines (XGBoost/LightGBM), sequential DL (LSTM/BiLSTM/Transformer) | *Pending* |
-| **Milestone 6 — Attention & Fuzzy Intelligence** | Temporal attention and fuzzy rate-of-change attention integration | *Pending* |
-| **Milestone 7 — Evaluation & Explainability** | Multi-model benchmark suite, ablation experiments, XAI feature attributions | *Pending* |
-| **Milestone 8 — Application Integration** | REST prediction endpoints and full 9-page analytical dashboard views | *Planned* |
-| **Milestone 9 — Deployment & Validation** | End-to-end integration tests and containerized validation | *Planned* |
+| **Milestone 2 — Application Infrastructure** | Monorepo structure, FastAPI core, Next.js dev shell, tests, Docker config | **Complete** *(runtime/build verification pending)* |
+| **Milestone 3 — Data Acquisition & Validation** | Ingestion pipeline, schema validation, profiling, EDA report & figures | **Complete** |
+| **Milestone 4 — Data Cleaning & Preprocessing** | Chronological city split, `city_forward_fill_then_train_median`, `StandardScaler` | **Complete** |
+| **Milestone 5 — Feature Engineering & Sequence Generation** | 82-feature pipeline, 30-day lookback tensors (`continuous_history`), target masking | **Complete** *(caveats documented)* |
+| **Milestone 6 — Baseline Machine Learning Models** | XGBoost & LightGBM on 2,460 flattened features, tuning, metrics, CLI & tests | *Implemented (Not Executed)* |
+| **Milestone 7 — Advanced Forecasting Models** | LSTM, BiLSTM, Transformer, CNN-BiLSTM, temporal & fuzzy attention | *Not Started* |
+| **Milestone 8 — Evaluation & Explainability** | Multi-model benchmarks, ablation experiments, SHAP/XAI, error analysis | *Partially Complete (Metrics/Plots Only)* |
+| **Milestone 9 — Application Integration & Deployment** | Full REST endpoints, 9-page dashboard, maps, E2E tests & deployment validation | *Not Started (Dev Shell Only)* |
 
 ---
 

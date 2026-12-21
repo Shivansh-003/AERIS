@@ -58,12 +58,17 @@ data/processed/sequences/*.npy
 !data/raw/README.md
 !data/processed/README.md
 
-# Model Artifacts & Checkpoints
-artifacts/checkpoints/*.pt
-artifacts/checkpoints/*.joblib
-artifacts/checkpoints/*.onnx
+# Model Artifacts, Checkpoints & Experiment Outputs
+artifacts/checkpoints/**
+artifacts/metrics/**
 artifacts/scalers/*.joblib
+data/artifacts/**/*.joblib
+outputs/baselines/**
+models/**
+reports/**
 !artifacts/README.md
+!artifacts/checkpoints/README.md
+!artifacts/metrics/README.md
 
 # Logs & Temporary Files
 *.log

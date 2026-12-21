@@ -45,9 +45,9 @@ python scripts/run_eda.py
 * **JSON Analysis Report:** `outputs/eda/eda_report.json`
 * **Visualization Figures:** `outputs/eda/figures/` (contains 9 high-resolution diagnostic plots)
 
-## Data Preprocessing Pipeline (Data Preparation)
+## Data Preprocessing Pipeline (Milestone 4 — Data Cleaning & Preprocessing)
 
-To execute leak-free chronological partitioning, city-aware forward-fill, training median imputation, and StandardScaler fitting:
+To execute leak-free chronological partitioning, city-aware forward-fill, training median imputation, and `StandardScaler` fitting:
 
 ```bash
 python scripts/run_preprocessing.py
@@ -60,7 +60,7 @@ Outputs generated:
 * `data/artifacts/preprocessing/scaler.joblib` (Fitted strictly on Train)
 * `data/artifacts/preprocessing/preprocessing_metadata.json`
 
-## Feature Engineering & 30-Day Sequence Generation
+## Feature Engineering & 30-Day Sequence Generation (Milestone 5)
 
 To generate leakage-safe 30-day lookback sequence tensors for supervised forecasting:
 
@@ -76,12 +76,22 @@ Outputs generated:
 * `data/artifacts/sequences/sequence_features.json` (Complete 82-feature channel inventory)
 * `data/artifacts/sequences/sequence_metadata.json`
 
-### Sequence Formulation & Integrity Guardrails
-* **Lookback Window ($T=30$ days):** Input matrix $X(t) = [t-29, \dots, t]$ capturing multi-week temporal trajectories.
+### Sequence Formulation, Integrity Guardrails & Known Caveats
+* **Lookback Window ($T=30$ days):** Input matrix $X(t) = [t-29, \dots, t]$ capturing multi-week temporal trajectories across **82 features** (13 base scaled pollutants + `AQI`, 8 calendar sin/cos, 12 lags, 28 rolling stats, 15 ROC, 6 volatility).
 * **Forecast Horizon ($H=1$ day):** Supervised prediction target is single-day-ahead AQI $y(t) = \text{AQI}(t+1)$.
-* **Target Validity Filtering:** Evaluates strictly on authentic CPCB observations (`aqi_target_valid == True`). Imputed AQI values are strictly prohibited from becoming ground-truth labels.
+* **Target Validity Filtering:** Evaluates strictly on authentic CPCB observations (`aqi_target_valid == True`). Imputed AQI values are strictly prohibited from becoming ground-truth labels (though imputed historical `AQI` is present as an input feature channel).
 * **City Boundary Isolation:** Windows and backward operations never cross city boundaries.
-* **Continuous History Boundary Policy:** Validation and test sequences use historical preceding context up to time $t$ to forecast targets at $t+1$ without temporal leakage.
+* **Continuous History Boundary Policy:** Validation and test sequences use historical preceding context up to time $t$ to forecast targets at $t+1$ without future-data leakage.
+* **Known Methodological Caveats (pending separate decision before Milestone 7):**
+  1. **Per-split feature reset:** `fit_and_scale_engineered_features()` computes lags, rolling stats, ROC, and volatility separately per partition before `continuous_history` concatenates them, causing cold-start resets immediately after train→val and val→test boundaries (not future leakage, but discontinuous boundary features).
+  2. **Calendar-gap continuity:** `extract_city_sequences()` indexes consecutive *rows* rather than verifying 1-day calendar spacing between rows.
+  3. **Standardized ROC:** ROC features are standardized by `StandardScaler` (`data/artifacts/sequences/feature_scaler.joblib`), so Milestone 7 fuzzy attention must either preserve unstandardized ROC or recalibrate membership thresholds.
+  4. **Cross-city train date overlap:** Per-city 70/15/15 splits cause late-starting cities (e.g., Aizawl starting `2020-03-11`) to contribute 2020 rows to global training medians/scaler statistics.
+
+## Canonical vs. Mirror Artifact Locations
+* **Canonical preprocessing scaler bundle:** `data/artifacts/preprocessing/scaler.joblib` (contains both feature `StandardScaler`, `target_scaler`, and metadata). `artifacts/scalers/scaler.joblib` is a legacy raw feature-scaler backup copy.
+* **Canonical metadata JSONs:** `data/artifacts/preprocessing/preprocessing_metadata.json` and `data/artifacts/sequences/sequence_metadata.json`. Copies under `data/metadata/` are automated mirrors written for convenience.
+* **Sequence tensor formats:** `.npz` (~8.9 MB total) is the compact storage format; `.pt` (~243.5 MB total) stores uncompressed float32 tensors plus per-sample Python metadata dicts.
 
 ## Version Control Policy
-Raw datasets (`*.csv`, `*.parquet`), serialized sequence tensors (`*.pt`, `*.npz`), and binary scaler checkpoints (`*.joblib`) are ignored by git via `.gitignore` to prevent repository bloat while maintaining 100% deterministic reproducibility via pipeline CLI scripts.
+Raw datasets (`*.csv`, `*.parquet`), serialized sequence tensors (`*.pt`, `*.npz`), binary scaler checkpoints (`*.joblib`), model checkpoints (`artifacts/checkpoints/**`), metrics (`artifacts/metrics/**`), and baseline experiment outputs (`outputs/baselines/**`) are ignored by git via `.gitignore` to prevent repository bloat while maintaining deterministic reproducibility via pipeline CLI scripts. *(Note: legacy `data/artifacts/` `.joblib` files and `outputs/eda/` figures already tracked in Git remain untouched until explicitly reviewed.)*
