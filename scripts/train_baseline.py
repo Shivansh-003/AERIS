@@ -46,7 +46,7 @@ from backend.app.models.xgboost_baseline import XGBoostBaselineModel
 logger = logging.getLogger("aeris.scripts.train_baseline")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Parse CLI command-line arguments for baseline training."""
     parser = argparse.ArgumentParser(
         description="AERIS Baseline ML Experimentation Pipeline (XGBoost & LightGBM)",
@@ -70,14 +70,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--evaluate-test",
         action="store_true",
-        default=True,
-        help="Evaluate on held-out test split after validation evaluation.",
+        default=False,
+        help="Opt-in: evaluate on held-out test split after validation evaluation.",
     )
     parser.add_argument(
         "--no-evaluate-test",
         dest="evaluate_test",
         action="store_false",
-        help="Skip held-out test split evaluation.",
+        help="Explicitly skip held-out test split evaluation (default behavior).",
     )
     parser.add_argument(
         "--random-seed",
@@ -169,12 +169,43 @@ def parse_args() -> argparse.Namespace:
         help="Enable verbose iteration logging.",
     )
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def validate_cli_args(args: argparse.Namespace) -> None:
+    """Reject conflicting CLI combinations instead of silently ignoring flags."""
+    if not args.tune:
+        return
+
+    override_flags = []
+    if args.n_estimators is not None:
+        override_flags.append("--n-estimators")
+    if args.learning_rate is not None:
+        override_flags.append("--learning-rate")
+    if args.max_depth is not None:
+        override_flags.append("--max-depth")
+    if args.num_leaves is not None:
+        override_flags.append("--num-leaves")
+
+    if override_flags:
+        joined = ", ".join(override_flags)
+        raise ValueError(
+            f"Cannot combine --tune with explicit hyperparameter override flag(s): "
+            f"{joined}. Tuning uses the validation candidate grid and would replace "
+            "those overrides. Remove --tune to run with fixed overrides, or omit the "
+            "override flag(s) to execute validation tuning."
+        )
 
 
 def run_baseline_pipeline(args: argparse.Namespace) -> int:
     """Run baseline training, evaluation, artifact export, and plotting."""
     setup_logging()
+    try:
+        validate_cli_args(args)
+    except ValueError as exc:
+        logger.error(str(exc))
+        return 2
+
     logger.info("================================================================")
     logger.info("AERIS Milestone 6: Baseline Machine Learning Models Pipeline")
     logger.info("================================================================")
@@ -189,11 +220,15 @@ def run_baseline_pipeline(args: argparse.Namespace) -> int:
     train_ds = datasets["train"]
     val_ds = datasets["val"]
     test_ds = datasets["test"]
+    lookback_window = int(train_ds.original_shape[1])
 
     logger.info(f"Loaded Train: X_flat={train_ds.X_flat.shape}, y={train_ds.y.shape}")
     logger.info(f"Loaded Val:   X_flat={val_ds.X_flat.shape}, y={val_ds.y.shape}")
     logger.info(f"Loaded Test:  X_flat={test_ds.X_flat.shape}, y={test_ds.y.shape}")
-    logger.info(f"Total flattened features per sample: {len(flat_names)}")
+    logger.info(
+        f"Lookback window: {lookback_window} | "
+        f"Total flattened features per sample: {len(flat_names)}"
+    )
 
     # Prepare output directories
     model_dir = Path(args.output_model_dir)
@@ -210,7 +245,7 @@ def run_baseline_pipeline(args: argparse.Namespace) -> int:
         json.dump(
             {
                 "original_feature_count": len(feature_names),
-                "lookback_window": 30,
+                "lookback_window": lookback_window,
                 "flattened_feature_count": len(flat_names),
                 "original_feature_names": feature_names,
                 "flattened_feature_names": flat_names,
@@ -417,6 +452,11 @@ def run_baseline_pipeline(args: argparse.Namespace) -> int:
                 df_preds=test_df,
                 output_path=plots_dir / f"{m_type}_test_confusion_matrix.png",
             )
+        else:
+            logger.info(
+                f"Held-out test evaluation skipped for {m_type} "
+                "(pass --evaluate-test to evaluate on test split)."
+            )
 
         all_metrics_reports[m_type] = model_reports_dict
 
@@ -430,7 +470,7 @@ def run_baseline_pipeline(args: argparse.Namespace) -> int:
         json.dump(
             {
                 "input_features_per_step": len(feature_names),
-                "lookback_window": 30,
+                "lookback_window": lookback_window,
                 "flattened_features_total": len(flat_names),
                 "models": all_metrics_reports,
             },

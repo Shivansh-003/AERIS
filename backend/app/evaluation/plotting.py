@@ -8,6 +8,9 @@ residual distributions, and categorical confusion matrices.
 from pathlib import Path
 from typing import Optional, Union
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -41,6 +44,15 @@ def plot_model_comparison(
     Returns:
         Matplotlib Figure object.
     """
+    if metrics_summary_df is None or metrics_summary_df.empty:
+        raise ValueError("metrics_summary_df cannot be empty.")
+    required_cols = {"model", "rmse", "mae"}
+    missing = required_cols - set(metrics_summary_df.columns)
+    if missing:
+        raise ValueError(
+            f"metrics_summary_df missing required columns: {sorted(missing)}"
+        )
+
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
 
     has_split = (
@@ -117,15 +129,27 @@ def plot_actual_vs_predicted_timeseries(
     Returns:
         Matplotlib Figure object.
     """
+    if df_preds is None or df_preds.empty:
+        raise ValueError("df_preds cannot be empty.")
+    required_cols = {"actual_aqi", "predicted_aqi"}
+    missing = required_cols - set(df_preds.columns)
+    if missing:
+        raise ValueError(f"df_preds missing required columns: {sorted(missing)}")
+
     df_sub = df_preds.copy()
     if city_name is not None and "city" in df_sub.columns:
         df_sub = df_sub[df_sub["city"] == city_name]
+        if df_sub.empty:
+            raise ValueError(f"No prediction records found for city '{city_name}'.")
     elif "city" in df_sub.columns and len(df_sub["city"].unique()) > 0:
         city_name = df_sub["city"].iloc[0]
         df_sub = df_sub[df_sub["city"] == city_name]
 
     if "target_date" in df_sub.columns:
         df_sub = df_sub.sort_values(by="target_date").tail(max_days)
+
+    if df_sub.empty:
+        raise ValueError("Filtered prediction DataFrame is empty.")
 
     fig, ax = plt.subplots(figsize=(14, 6))
 
@@ -198,12 +222,21 @@ def plot_residuals_distribution(
     Returns:
         Matplotlib Figure.
     """
-    residuals = df_preds["residual"].to_numpy()
+    if df_preds is None or df_preds.empty or "residual" not in df_preds.columns:
+        raise ValueError("df_preds must be non-empty and contain a 'residual' column.")
+
+    residuals = df_preds["residual"].to_numpy(dtype=np.float64)
+    residuals = residuals[np.isfinite(residuals)]
+    if len(residuals) == 0:
+        raise ValueError("No finite residual values available to plot.")
+
+    mean_res = float(np.mean(residuals))
+    std_res = float(np.std(residuals))
 
     fig, ax = plt.subplots(figsize=(9, 5))
     sns.histplot(
         residuals,
-        kde=True,
+        kde=bool(len(residuals) > 1 and std_res > 0.0),
         ax=ax,
         color="#1f77b4",
         bins=40,
@@ -211,9 +244,6 @@ def plot_residuals_distribution(
         edgecolor="white",
         alpha=0.6,
     )
-
-    mean_res = float(np.mean(residuals))
-    std_res = float(np.std(residuals))
 
     ax.axvline(
         0, color="black", linestyle="--", linewidth=1.2, label="Zero Bias (Ideal)"
@@ -263,11 +293,23 @@ def plot_predicted_vs_actual_scatter(
     Returns:
         Matplotlib Figure.
     """
-    fig, ax = plt.subplots(figsize=(7, 7))
+    if df_preds is None or df_preds.empty:
+        raise ValueError("df_preds cannot be empty.")
+    required_cols = {"actual_aqi", "predicted_aqi"}
+    missing = required_cols - set(df_preds.columns)
+    if missing:
+        raise ValueError(f"df_preds missing required columns: {sorted(missing)}")
 
-    y_true = df_preds["actual_aqi"]
-    y_pred = df_preds["predicted_aqi"]
-    max_val = max(float(y_true.max()), float(y_pred.max())) + 20
+    y_true = df_preds["actual_aqi"].to_numpy(dtype=np.float64)
+    y_pred = df_preds["predicted_aqi"].to_numpy(dtype=np.float64)
+    valid = np.isfinite(y_true) & np.isfinite(y_pred)
+    y_true = y_true[valid]
+    y_pred = y_pred[valid]
+    if len(y_true) == 0:
+        raise ValueError("No finite actual/predicted pairs available to plot.")
+
+    fig, ax = plt.subplots(figsize=(7, 7))
+    max_val = max(float(np.max(y_true)), float(np.max(y_pred)), 1.0) + 20
 
     ax.scatter(y_true, y_pred, alpha=0.3, s=15, color="#2b5c8f", edgecolor="none")
     ax.plot(
@@ -310,6 +352,13 @@ def plot_category_confusion_matrix(
     Returns:
         Matplotlib Figure.
     """
+    if df_preds is None or df_preds.empty:
+        raise ValueError("df_preds cannot be empty.")
+    required_cols = {"actual_category", "predicted_category"}
+    missing = required_cols - set(df_preds.columns)
+    if missing:
+        raise ValueError(f"df_preds missing required columns: {sorted(missing)}")
+
     cm = confusion_matrix(
         df_preds["actual_category"],
         df_preds["predicted_category"],

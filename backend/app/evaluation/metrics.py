@@ -106,7 +106,7 @@ def aqi_to_category_single(aqi: float) -> str:
     Returns:
         One of 'Good', 'Satisfactory', 'Moderate', 'Poor', 'Very Poor', 'Severe'.
     """
-    if np.isnan(aqi):
+    if not np.isfinite(aqi):
         return "Unknown"
     # Clip negative predictions to 0.0 for domain validity
     val = max(0.0, float(aqi))
@@ -137,7 +137,7 @@ def aqi_to_category(
         1D numpy array of string category labels.
     """
     arr = np.asarray(aqi_array, dtype=np.float64)
-    categories = np.empty(arr.shape, dtype=object)
+    categories = np.full(arr.shape, "Unknown", dtype=object)
 
     # Standard CPCB Breakpoints:
     # Good: <= 50
@@ -146,16 +146,34 @@ def aqi_to_category(
     # Poor: (200, 300]
     # Very Poor: (300, 400]
     # Severe: > 400
-    clipped = np.clip(arr, 0.0, None)
+    valid_mask = np.isfinite(arr)
+    if np.any(valid_mask):
+        clipped = np.clip(arr[valid_mask], 0.0, None)
+        valid_cats = np.full(clipped.shape, "Unknown", dtype=object)
 
-    categories[clipped <= 50.0] = "Good"
-    categories[(clipped > 50.0) & (clipped <= 100.0)] = "Satisfactory"
-    categories[(clipped > 100.0) & (clipped <= 200.0)] = "Moderate"
-    categories[(clipped > 200.0) & (clipped <= 300.0)] = "Poor"
-    categories[(clipped > 300.0) & (clipped <= 400.0)] = "Very Poor"
-    categories[clipped > 400.0] = "Severe"
+        valid_cats[clipped <= 50.0] = "Good"
+        valid_cats[(clipped > 50.0) & (clipped <= 100.0)] = "Satisfactory"
+        valid_cats[(clipped > 100.0) & (clipped <= 200.0)] = "Moderate"
+        valid_cats[(clipped > 200.0) & (clipped <= 300.0)] = "Poor"
+        valid_cats[(clipped > 300.0) & (clipped <= 400.0)] = "Very Poor"
+        valid_cats[clipped > 400.0] = "Severe"
+        categories[valid_mask] = valid_cats
 
     return categories
+
+
+def _validate_finite_pair(y_true: np.ndarray, y_pred: np.ndarray) -> None:
+    """Validate matching lengths and absence of NaN/Inf values."""
+    if len(y_true) != len(y_pred):
+        raise ValueError(
+            f"Shape mismatch: y_true ({len(y_true)}) vs y_pred ({len(y_pred)})"
+        )
+    if not np.isfinite(y_true).all():
+        bad_count = int((~np.isfinite(y_true)).sum())
+        raise ValueError(f"y_true contains {bad_count} NaN or infinite values.")
+    if not np.isfinite(y_pred).all():
+        bad_count = int((~np.isfinite(y_pred)).sum())
+        raise ValueError(f"y_pred contains {bad_count} NaN or infinite values.")
 
 
 def calculate_regression_metrics(
@@ -176,8 +194,7 @@ def calculate_regression_metrics(
     y_t = np.asarray(y_true, dtype=np.float64).ravel()
     y_p = np.asarray(y_pred, dtype=np.float64).ravel()
 
-    if len(y_t) != len(y_p):
-        raise ValueError(f"Shape mismatch: y_true ({len(y_t)}) vs y_pred ({len(y_p)})")
+    _validate_finite_pair(y_t, y_p)
     if len(y_t) == 0:
         return RegressionMetrics(rmse=0.0, mae=0.0, r2=0.0, mape=0.0, sample_count=0)
 
@@ -186,14 +203,24 @@ def calculate_regression_metrics(
     mae = float(mean_absolute_error(y_t, y_p))
     r2 = float(r2_score(y_t, y_p)) if len(y_t) > 1 and np.var(y_t) > 0 else 0.0
 
-    # Safe percentage error
-    mape = float(np.mean(np.abs((y_t - y_p) / np.maximum(np.abs(y_t), eps))) * 100.0)
+    # Mask zero/near-zero actual targets to avoid division explosion in MAPE.
+    # Returns NaN when no valid nonzero targets remain.
+    nonzero_mask = np.abs(y_t) > eps
+    if np.any(nonzero_mask):
+        mape = float(
+            np.mean(
+                np.abs((y_t[nonzero_mask] - y_p[nonzero_mask]) / y_t[nonzero_mask])
+            )
+            * 100.0
+        )
+    else:
+        mape = float("nan")
 
     return RegressionMetrics(
-        rmse=round(rmse, 4),
-        mae=round(mae, 4),
-        r2=round(r2, 4),
-        mape=round(mape, 4),
+        rmse=rmse,
+        mae=mae,
+        r2=r2,
+        mape=mape,
         sample_count=len(y_t),
     )
 
@@ -211,16 +238,40 @@ def calculate_category_metrics(
     Returns:
         CategoricalMetrics dataclass with accuracy, macro F1, and per-class stats.
     """
-    cat_true = aqi_to_category(y_true_continuous)
-    cat_pred = aqi_to_category(y_pred_continuous)
+    y_t = np.asarray(y_true_continuous, dtype=np.float64).ravel()
+    y_p = np.asarray(y_pred_continuous, dtype=np.float64).ravel()
+    _validate_finite_pair(y_t, y_p)
+
+    cat_true = aqi_to_category(y_t)
+    cat_pred = aqi_to_category(y_p)
 
     acc = float(accuracy_score(cat_true, cat_pred))
-    macro_f1 = float(f1_score(cat_true, cat_pred, average="macro", zero_division=0))
+    macro_f1 = float(
+        f1_score(
+            cat_true,
+            cat_pred,
+            labels=AQI_CATEGORIES,
+            average="macro",
+            zero_division=0,
+        )
+    )
     macro_prec = float(
-        precision_score(cat_true, cat_pred, average="macro", zero_division=0)
+        precision_score(
+            cat_true,
+            cat_pred,
+            labels=AQI_CATEGORIES,
+            average="macro",
+            zero_division=0,
+        )
     )
     macro_rec = float(
-        recall_score(cat_true, cat_pred, average="macro", zero_division=0)
+        recall_score(
+            cat_true,
+            cat_pred,
+            labels=AQI_CATEGORIES,
+            average="macro",
+            zero_division=0,
+        )
     )
 
     # Compute Severe bucket recall (index where true category is "Severe")
@@ -249,9 +300,9 @@ def calculate_category_metrics(
     for cat in AQI_CATEGORIES:
         if cat in report_dict:
             per_cat[cat] = {
-                "precision": round(float(report_dict[cat]["precision"]), 4),
-                "recall": round(float(report_dict[cat]["recall"]), 4),
-                "f1_score": round(float(report_dict[cat]["f1-score"]), 4),
+                "precision": float(report_dict[cat]["precision"]),
+                "recall": float(report_dict[cat]["recall"]),
+                "f1_score": float(report_dict[cat]["f1-score"]),
                 "support": int(report_dict[cat]["support"]),
             }
         else:
@@ -263,11 +314,11 @@ def calculate_category_metrics(
             }
 
     return CategoricalMetrics(
-        category_accuracy=round(acc, 4),
-        category_macro_f1=round(macro_f1, 4),
-        category_macro_precision=round(macro_prec, 4),
-        category_macro_recall=round(macro_rec, 4),
-        severe_bucket_recall=round(severe_recall, 4),
+        category_accuracy=acc,
+        category_macro_f1=macro_f1,
+        category_macro_precision=macro_prec,
+        category_macro_recall=macro_rec,
+        severe_bucket_recall=severe_recall,
         per_category_metrics=per_cat,
     )
 

@@ -99,6 +99,104 @@ def flatten_sequences(
     return X_flat, flat_names
 
 
+def _load_npz_metadata(
+    npz_data: Any, seq_dir: Path, split: str
+) -> List[Dict[str, Any]]:
+    """Extract sample metadata from an .npz bundle or sidecar JSON if available."""
+    if "metadata" in npz_data.files:
+        raw_meta = npz_data["metadata"]
+        if isinstance(raw_meta, np.ndarray) and raw_meta.ndim == 0:
+            raw_val = raw_meta.item()
+            if isinstance(raw_val, (str, bytes)):
+                decoded = json.loads(raw_val)
+                if isinstance(decoded, list):
+                    return decoded
+            elif isinstance(raw_val, list):
+                return raw_val
+        elif isinstance(raw_meta, np.ndarray):
+            items = raw_meta.tolist()
+            if items and isinstance(items[0], (str, bytes)):
+                return [json.loads(item) for item in items]
+            return items
+
+    sidecar_path = seq_dir / f"{split}_metadata.json"
+    if sidecar_path.exists():
+        with open(sidecar_path, "r", encoding="utf-8") as f:
+            decoded = json.load(f)
+            if isinstance(decoded, list):
+                return decoded
+
+    logger.warning(
+        f"Metadata unavailable for '{split}' loaded via .npz fallback in {seq_dir}. "
+        "City and date fields will be empty unless metadata is supplied."
+    )
+    return []
+
+
+def _validate_loaded_split(
+    split: str,
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    ys_arr: np.ndarray,
+    meta_list: List[Dict[str, Any]],
+    expected_lookback: Optional[int],
+    expected_feature_count: Optional[int],
+    expected_shape: Optional[List[int]],
+) -> None:
+    """Validate shapes, sample alignment, metadata consistency, and finiteness."""
+    if x_arr.ndim != 3:
+        raise ValueError(
+            f"Split '{split}' X must be a 3D tensor (N, T, D), got shape {x_arr.shape}."
+        )
+    if y_arr.ndim != 1:
+        raise ValueError(
+            f"Split '{split}' y must be a 1D array (N,), got shape {y_arr.shape}."
+        )
+    if ys_arr.ndim != 1:
+        raise ValueError(
+            f"Split '{split}' y_scaled must be 1D (N,), got shape {ys_arr.shape}."
+        )
+
+    n_samples, seq_len, num_feats = x_arr.shape
+    if not (n_samples == len(y_arr) == len(ys_arr)):
+        raise ValueError(
+            f"Sample count mismatch in split '{split}': "
+            f"X={n_samples}, y={len(y_arr)}, y_scaled={len(ys_arr)}."
+        )
+    if meta_list and len(meta_list) != n_samples:
+        raise ValueError(
+            f"Metadata count mismatch in split '{split}': "
+            f"metadata={len(meta_list)} vs X={n_samples}."
+        )
+    if expected_lookback is not None and seq_len != expected_lookback:
+        raise ValueError(
+            f"Lookback window mismatch in split '{split}': "
+            f"tensor has T={seq_len}, metadata expects T={expected_lookback}."
+        )
+    if expected_feature_count is not None and num_feats != expected_feature_count:
+        raise ValueError(
+            f"Feature count mismatch in split '{split}': "
+            f"tensor has D={num_feats}, metadata expects D={expected_feature_count}."
+        )
+    if expected_shape is not None and list(x_arr.shape) != list(expected_shape):
+        raise ValueError(
+            f"Tensor shape mismatch in split '{split}': "
+            f"got {list(x_arr.shape)}, metadata expects {list(expected_shape)}."
+        )
+
+    for arr_name, arr in (("X", x_arr), ("y", y_arr), ("y_scaled", ys_arr)):
+        if np.isnan(arr).any():
+            nan_cnt = int(np.isnan(arr).sum())
+            raise ValueError(
+                f"NaN values detected in split '{split}' array '{arr_name}': {nan_cnt}."
+            )
+        if np.isinf(arr).any():
+            inf_cnt = int(np.isinf(arr).sum())
+            raise ValueError(
+                f"Infinite values detected in split '{split}' '{arr_name}': {inf_cnt}."
+            )
+
+
 def load_baseline_sequences(
     sequences_dir: Union[str, Path] = "data/processed/sequences",
     metadata_path: Union[str, Path] = "data/artifacts/sequences/sequence_metadata.json",
@@ -116,7 +214,7 @@ def load_baseline_sequences(
 
     Raises:
         FileNotFoundError: If sequence files or metadata cannot be found.
-        ValueError: If array shapes or metadata counts are inconsistent.
+        ValueError: If array shapes, finiteness, or metadata counts are inconsistent.
     """
     seq_dir = Path(sequences_dir)
     meta_p = Path(metadata_path)
@@ -124,12 +222,30 @@ def load_baseline_sequences(
     if not seq_dir.exists():
         raise FileNotFoundError(f"Sequences directory not found: {seq_dir}")
 
-    # Load feature names from metadata or artifact JSON
+    # Load feature names and sequence contract from metadata JSON
     feature_names: List[str] = []
+    meta_lookback: Optional[int] = None
+    meta_feature_count: Optional[int] = None
+    meta_tensor_shapes: Dict[str, Dict[str, List[int]]] = {}
+
     if meta_p.exists():
         with open(meta_p, "r", encoding="utf-8") as f:
             meta_json = json.load(f)
-            feature_names = meta_json.get("feature_names", [])
+        inner_meta = meta_json.get("metadata", {}) or {}
+        config_meta = meta_json.get("config", {}) or {}
+
+        feature_names = meta_json.get("feature_names") or inner_meta.get(
+            "feature_names", []
+        )
+        meta_lookback = inner_meta.get(
+            "lookback_window",
+            meta_json.get("lookback_window", config_meta.get("lookback_window")),
+        )
+        meta_feature_count = meta_json.get(
+            "feature_count",
+            inner_meta.get("feature_count_per_timestep"),
+        )
+        meta_tensor_shapes = inner_meta.get("tensor_shapes", {}) or {}
 
     if not feature_names:
         feat_json_path = (
@@ -139,8 +255,13 @@ def load_baseline_sequences(
             with open(feat_json_path, "r", encoding="utf-8") as f:
                 feat_json = json.load(f)
                 feature_names = feat_json.get("feature_names", [])
+                if meta_feature_count is None:
+                    meta_feature_count = feat_json.get("feature_count")
 
     datasets: Dict[str, BaselineDataset] = {}
+    resolved_lookback: Optional[int] = (
+        int(meta_lookback) if meta_lookback is not None else None
+    )
 
     for split in ["train", "val", "test"]:
         pt_file = seq_dir / f"{split}_sequences.pt"
@@ -155,25 +276,26 @@ def load_baseline_sequences(
             import torch
 
             bundle = torch.load(pt_file, weights_only=False)
-            x_arr = bundle["X"].numpy()
-            y_arr = bundle["y"].numpy()
-            ys_arr = bundle["y_scaled"].numpy()
+            x_arr = bundle["X"].detach().cpu().numpy()
+            y_arr = bundle["y"].detach().cpu().numpy()
+            ys_arr = bundle["y_scaled"].detach().cpu().numpy()
             meta_list = bundle.get("metadata", [])
             if not feature_names and "feature_names" in bundle:
                 feature_names = bundle["feature_names"]
 
         elif npz_file.exists():
-            npz_data = np.load(npz_file, allow_pickle=True)
-            x_arr = npz_data["X"]
-            y_arr = npz_data["y"]
-            ys_arr = npz_data["y_scaled"]
+            with np.load(npz_file, allow_pickle=True) as npz_data:
+                x_arr = npz_data["X"]
+                y_arr = npz_data["y"]
+                ys_arr = npz_data["y_scaled"]
+                meta_list = _load_npz_metadata(npz_data, seq_dir, split)
         elif pt_file.exists():
             import torch
 
             bundle = torch.load(pt_file, weights_only=False)
-            x_arr = bundle["X"].numpy()
-            y_arr = bundle["y"].numpy()
-            ys_arr = bundle["y_scaled"].numpy()
+            x_arr = bundle["X"].detach().cpu().numpy()
+            y_arr = bundle["y"].detach().cpu().numpy()
+            ys_arr = bundle["y_scaled"].detach().cpu().numpy()
             meta_list = bundle.get("metadata", [])
             if not feature_names and "feature_names" in bundle:
                 feature_names = bundle["feature_names"]
@@ -187,12 +309,39 @@ def load_baseline_sequences(
                 f"Feature names could not be resolved for '{split}'"
             )
 
+        if resolved_lookback is None and x_arr.ndim == 3:
+            resolved_lookback = int(x_arr.shape[1])
+            logger.warning(
+                f"Lookback window not found in metadata; inferred "
+                f"lookback_window={resolved_lookback} from split '{split}'."
+            )
+
+        expected_shape = (
+            meta_tensor_shapes.get(split, {}).get("X")
+            if isinstance(meta_tensor_shapes, dict)
+            else None
+        )
+        _validate_loaded_split(
+            split=split,
+            x_arr=x_arr,
+            y_arr=y_arr,
+            ys_arr=ys_arr,
+            meta_list=meta_list,
+            expected_lookback=resolved_lookback,
+            expected_feature_count=(
+                int(meta_feature_count)
+                if meta_feature_count is not None
+                else len(feature_names)
+            ),
+            expected_shape=expected_shape,
+        )
+
         # Flatten sequence tensor
         orig_shape = x_arr.shape
-        x_flat, flat_names = flatten_sequences(
+        x_flat, _ = flatten_sequences(
             X_3d=x_arr,
             feature_names=feature_names,
-            lookback_window=30,
+            lookback_window=resolved_lookback,
         )
 
         datasets[split] = BaselineDataset(
@@ -208,9 +357,10 @@ def load_baseline_sequences(
             f"targets={len(y_arr)}"
         )
 
+    final_lookback = resolved_lookback if resolved_lookback is not None else 30
     flat_feature_names = generate_flattened_feature_names(
         feature_names=feature_names,
-        lookback_window=30,
+        lookback_window=final_lookback,
     )
 
     return datasets, feature_names, flat_feature_names

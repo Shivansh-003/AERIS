@@ -71,20 +71,19 @@ class XGBoostBaselineModel:
         early_stopping_rounds = params.pop("early_stopping_rounds", None)
         eval_metric = params.pop("eval_metric", "rmse")
 
-        # Instantiate XGBRegressor
-        if X_val is not None and y_val is not None and early_stopping_rounds:
-            self._model = xgb.XGBRegressor(
-                **params,
-                eval_metric=eval_metric,
-                early_stopping_rounds=early_stopping_rounds,
-            )
-            eval_set: List[Tuple[np.ndarray, np.ndarray]] = [
-                (X_train, y_train),
-                (X_val, y_val),
-            ]
-        else:
-            self._model = xgb.XGBRegressor(**params, eval_metric=eval_metric)
-            eval_set = None
+        has_val = X_val is not None and y_val is not None
+        eval_set: Optional[List[Tuple[np.ndarray, np.ndarray]]] = None
+        if has_val:
+            eval_set = [(X_train, y_train), (X_val, y_val)]
+
+        # Instantiate XGBRegressor (eval_metric & early_stopping_rounds are
+        # accepted via XGBModel.__init__ in XGBoost 2.x/3.x).
+        init_kwargs = dict(params)
+        init_kwargs["eval_metric"] = eval_metric
+        if has_val and early_stopping_rounds:
+            init_kwargs["early_stopping_rounds"] = early_stopping_rounds
+
+        self._model = xgb.XGBRegressor(**init_kwargs)
 
         logger.info(
             f"Training XGBoost Regressor on {X_train.shape[0]} samples with "
@@ -100,7 +99,14 @@ class XGBoostBaselineModel:
 
         self._is_fitted = True
         self._best_iteration = getattr(self._model, "best_iteration", None)
-        self._evals_result = getattr(self._model, "evals_result_", {})
+        if eval_set is not None and hasattr(self._model, "evals_result"):
+            try:
+                self._evals_result = self._model.evals_result() or {}
+            except Exception as exc:
+                logger.warning(f"XGBoost evaluation history unavailable: {exc}")
+                self._evals_result = {}
+        else:
+            self._evals_result = {}
 
         logger.info(
             f"XGBoost training complete. Best iteration: {self._best_iteration}"

@@ -5,13 +5,17 @@ continuous regression metrics, CPCB NAQI category conversions, prediction schema
 and model wrapper save/load utilities without running full training.
 """
 
+import json
+import logging
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 from backend.app.evaluation.metrics import (
+    AQI_CATEGORIES,
     aqi_to_category,
+    aqi_to_category_single,
     calculate_category_metrics,
     calculate_regression_metrics,
     evaluate_predictions,
@@ -492,3 +496,279 @@ def test_plotting_smoke(tmp_path: Path) -> None:
 
     plot_category_confusion_matrix(df_preds, output_path=tmp_path / "cm.png")
     assert (tmp_path / "cm.png").exists()
+
+
+# -----------------------------------------------------------------------------
+# 7. STAGE 1 CRITICAL BUG-FIX REGRESSION TESTS
+# -----------------------------------------------------------------------------
+
+
+def test_xgboost_evals_result_history(tmp_path: Path) -> None:
+    """Verify XGBoost captures and persists train/val evals_result() history."""
+    np.random.seed(42)
+    x_tr = np.random.randn(20, 6).astype(np.float32)
+    y_tr = np.random.uniform(50, 300, size=20).astype(np.float32)
+    x_va = np.random.randn(10, 6).astype(np.float32)
+    y_va = np.random.uniform(50, 300, size=10).astype(np.float32)
+
+    # With early stopping
+    cfg_es = XGBoostBaselineConfig(
+        n_estimators=4, max_depth=2, early_stopping_rounds=2, random_state=42
+    )
+    model = XGBoostBaselineModel(
+        config=cfg_es, feature_names=[f"f{i}" for i in range(6)]
+    )
+    model.fit(x_tr, y_tr, X_val=x_va, y_val=y_va)
+    assert "validation_0" in model._evals_result
+    assert "validation_1" in model._evals_result
+    assert "rmse" in model._evals_result["validation_0"]
+    assert len(model._evals_result["validation_1"]["rmse"]) > 0
+
+    ckpt = tmp_path / "xgb_hist.joblib"
+    model.save(ckpt)
+    loaded = XGBoostBaselineModel.load(ckpt)
+    assert loaded._evals_result == model._evals_result
+
+    # Without early stopping, eval_set is still recorded when validation is provided
+    cfg_no_es = XGBoostBaselineConfig(
+        n_estimators=3, max_depth=2, early_stopping_rounds=None, random_state=42
+    )
+    model_no_es = XGBoostBaselineModel(config=cfg_no_es)
+    model_no_es.fit(x_tr, y_tr, X_val=x_va, y_val=y_va)
+    assert "validation_0" in model_no_es._evals_result
+    assert "validation_1" in model_no_es._evals_result
+
+    # Without validation data, evals_result defaults cleanly to empty dict
+    model_no_val = XGBoostBaselineModel(config=cfg_no_es)
+    model_no_val.fit(x_tr, y_tr)
+    assert model_no_val._evals_result == {}
+
+
+def test_aqi_to_category_handles_nan_and_inf() -> None:
+    """Verify vectorized and scalar AQI converters map NaN/Inf to 'Unknown'."""
+    values = [np.nan, np.inf, -np.inf, -5.0, 50.0, 450.0]
+    cats = list(aqi_to_category(values))
+    assert cats == ["Unknown", "Unknown", "Unknown", "Good", "Good", "Severe"]
+    assert aqi_to_category_single(float("nan")) == "Unknown"
+    assert aqi_to_category_single(float("inf")) == "Unknown"
+    assert aqi_to_category_single(float("-inf")) == "Unknown"
+
+
+def test_category_metrics_missing_classes_uses_all_labels() -> None:
+    """Verify macro metrics consistently average across all 6 CPCB labels."""
+    # Only 'Good' and 'Satisfactory' are present; remaining 4 buckets are absent.
+    y_true = np.array([30.0, 40.0, 70.0, 80.0])
+    y_pred = np.array([35.0, 45.0, 75.0, 85.0])
+
+    cat_metrics = calculate_category_metrics(y_true, y_pred)
+    assert cat_metrics.category_accuracy == 1.0
+    # 2 perfect classes + 4 zero-support classes => macro avg = 2 / 6 = 1/3
+    expected_macro = 2.0 / len(AQI_CATEGORIES)
+    assert cat_metrics.category_macro_f1 == pytest.approx(expected_macro)
+    assert cat_metrics.category_macro_precision == pytest.approx(expected_macro)
+    assert cat_metrics.category_macro_recall == pytest.approx(expected_macro)
+    assert cat_metrics.severe_bucket_recall == 0.0
+
+
+def test_regression_metrics_mape_zero_mask_and_validation() -> None:
+    """Verify MAPE masks zero targets, returns NaN if none remain, rejects NaN/Inf."""
+    y_true = np.array([0.0, 100.0, 200.0])
+    y_pred = np.array([15.0, 110.0, 180.0])
+    metrics = calculate_regression_metrics(y_true, y_pred)
+    # Only nonzero entries (100->110 is 10%, 200->180 is 10%) => MAPE = 10.0%
+    assert metrics.mape == pytest.approx(10.0)
+    # Full precision preserved (no premature 4-decimal rounding)
+    assert metrics.r2 == pytest.approx(
+        1.0 - (15**2 + 10**2 + 20**2) / np.sum((y_true - y_true.mean()) ** 2)
+    )
+
+    all_zero = calculate_regression_metrics(np.array([0.0, 0.0]), np.array([5.0, 10.0]))
+    assert np.isnan(all_zero.mape)
+
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        calculate_regression_metrics(np.array([np.nan, 100.0]), np.array([10.0, 100.0]))
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        calculate_regression_metrics(np.array([10.0, 100.0]), np.array([np.inf, 100.0]))
+
+
+def test_sequence_loader_validation_and_non_30_lookback(tmp_path: Path) -> None:
+    """Verify metadata-driven lookback window, shape checks, and NaN/Inf rejection."""
+    import torch
+
+    seq_dir = tmp_path / "sequences"
+    seq_dir.mkdir(parents=True)
+    feat_names = ["f1", "f2", "f3"]
+    lookback = 10
+    meta_path = tmp_path / "sequence_metadata.json"
+
+    shapes = {
+        split: {"X": [4, lookback, 3], "y": [4]} for split in ("train", "val", "test")
+    }
+    meta_path.write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "lookback_window": lookback,
+                    "feature_count_per_timestep": 3,
+                    "tensor_shapes": shapes,
+                },
+                "feature_count": 3,
+                "feature_names": feat_names,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for split in ("train", "val", "test"):
+        torch.save(
+            {
+                "X": torch.zeros((4, lookback, 3), dtype=torch.float32),
+                "y": torch.full((4,), 100.0, dtype=torch.float32),
+                "y_scaled": torch.zeros((4,), dtype=torch.float32),
+                "feature_names": feat_names,
+                "metadata": [
+                    {"city": "Delhi", "target_date": f"2020-01-0{i+1}"}
+                    for i in range(4)
+                ],
+            },
+            seq_dir / f"{split}_sequences.pt",
+        )
+
+    datasets, base_feats, flat_feats = load_baseline_sequences(
+        sequences_dir=seq_dir, metadata_path=meta_path
+    )
+    assert base_feats == feat_names
+    assert len(flat_feats) == lookback * 3
+    assert flat_feats[0] == "t-9__f1"
+    assert datasets["train"].X_flat.shape == (4, lookback * 3)
+
+    # Sample-count mismatch rejected
+    torch.save(
+        {
+            "X": torch.zeros((4, lookback, 3), dtype=torch.float32),
+            "y": torch.full((3,), 100.0, dtype=torch.float32),
+            "y_scaled": torch.zeros((4,), dtype=torch.float32),
+            "feature_names": feat_names,
+            "metadata": [],
+        },
+        seq_dir / "train_sequences.pt",
+    )
+    with pytest.raises(ValueError, match="Sample count mismatch"):
+        load_baseline_sequences(sequences_dir=seq_dir, metadata_path=meta_path)
+
+    # NaN rejected
+    bad_x = torch.zeros((4, lookback, 3), dtype=torch.float32)
+    bad_x[0, 0, 0] = float("nan")
+    torch.save(
+        {
+            "X": bad_x,
+            "y": torch.full((4,), 100.0, dtype=torch.float32),
+            "y_scaled": torch.zeros((4,), dtype=torch.float32),
+            "feature_names": feat_names,
+            "metadata": [],
+        },
+        seq_dir / "train_sequences.pt",
+    )
+    with pytest.raises(ValueError, match="NaN values detected"):
+        load_baseline_sequences(sequences_dir=seq_dir, metadata_path=meta_path)
+
+
+def test_sequence_loader_npz_fallback_metadata(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify .npz fallback preserves sidecar metadata and warns when absent."""
+    seq_dir = tmp_path / "npz_seqs"
+    seq_dir.mkdir(parents=True)
+    feat_names = ["f1", "f2"]
+    lookback = 5
+    meta_path = tmp_path / "sequence_metadata.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "metadata": {"lookback_window": lookback},
+                "feature_count": 2,
+                "feature_names": feat_names,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for split in ("train", "val", "test"):
+        np.savez_compressed(
+            seq_dir / f"{split}_sequences.npz",
+            X=np.zeros((2, lookback, 2), dtype=np.float32),
+            y=np.array([100.0, 120.0], dtype=np.float32),
+            y_scaled=np.array([0.0, 0.1], dtype=np.float32),
+        )
+
+    # Sidecar metadata preserved for train only; val/test should emit warnings
+    (seq_dir / "train_metadata.json").write_text(
+        json.dumps(
+            [
+                {"city": "Delhi", "target_date": "2020-01-01"},
+                {"city": "Delhi", "target_date": "2020-01-02"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="aeris.models.sequence_loader"):
+        datasets, _, flat_feats = load_baseline_sequences(
+            sequences_dir=seq_dir, metadata_path=meta_path, preferred_format="npz"
+        )
+
+    assert len(flat_feats) == lookback * 2
+    assert len(datasets["train"].metadata) == 2
+    assert datasets["train"].metadata[0]["city"] == "Delhi"
+    assert datasets["val"].metadata == []
+    assert any(
+        "Metadata unavailable for 'val'" in rec.message for rec in caplog.records
+    )
+
+
+def test_cli_tune_override_conflict_and_opt_in_test_eval() -> None:
+    """Verify --evaluate-test is opt-in and --tune rejects conflicting overrides."""
+    from scripts.train_baseline import parse_args, validate_cli_args
+
+    default_args = parse_args([])
+    assert default_args.evaluate_test is False
+
+    opt_in_args = parse_args(["--evaluate-test"])
+    assert opt_in_args.evaluate_test is True
+
+    opt_out_args = parse_args(["--no-evaluate-test"])
+    assert opt_out_args.evaluate_test is False
+
+    valid_tune = parse_args(["--tune"])
+    validate_cli_args(valid_tune)
+
+    conflict_args = parse_args(["--tune", "--max-depth", "5", "--n-estimators", "100"])
+    with pytest.raises(ValueError) as exc_info:
+        validate_cli_args(conflict_args)
+    error_message = str(exc_info.value)
+    assert "--max-depth" in error_message
+    assert "--n-estimators" in error_message
+
+
+def test_plot_baselines_filename_consistency() -> None:
+    """Verify plot_baselines.py derives prefixes matching train_baseline.py."""
+    from scripts.plot_baselines import derive_plot_prefix
+
+    assert derive_plot_prefix(Path("xgboost_test_predictions.csv")) == "xgboost_test"
+    assert derive_plot_prefix(Path("lightgbm_val_predictions.csv")) == "lightgbm_val"
+    assert derive_plot_prefix(Path("custom_run.csv")) == "custom_run"
+
+
+def test_plotting_empty_input_raises() -> None:
+    """Verify plotting functions fail cleanly on empty DataFrames."""
+    empty_df = pd.DataFrame()
+    with pytest.raises(ValueError, match="cannot be empty"):
+        plot_model_comparison(empty_df)
+    with pytest.raises(ValueError, match="cannot be empty"):
+        plot_actual_vs_predicted_timeseries(empty_df)
+    with pytest.raises(ValueError, match="non-empty"):
+        plot_residuals_distribution(empty_df)
+    with pytest.raises(ValueError, match="cannot be empty"):
+        plot_predicted_vs_actual_scatter(empty_df)
+    with pytest.raises(ValueError, match="cannot be empty"):
+        plot_category_confusion_matrix(empty_df)
